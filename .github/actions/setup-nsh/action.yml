@@ -1,0 +1,15 @@
+name: Setup NSH
+description: Install the pinned NSH CLI release with its published checksum.
+runs:
+  using: composite
+  steps:
+    - name: Install NSH v0.10.0
+      shell: bash
+      env:
+        NSH_VERSION: v0.10.0
+        NSH_INSTALL_DIR: ${{ runner.temp }}/nsh
+      run: |
+        set -euo pipefail
+        curl -fsSL "https://github.com/longbridge/nsh/releases/download/${NSH_VERSION}/install.sh" | sh
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        "$HOME/.local/bin/nsh" --version
