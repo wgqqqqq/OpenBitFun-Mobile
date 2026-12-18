@@ -1,0 +1,338 @@
+name: Mobile Package
+
+on:
+  push:
+    tags:
+      - 'mobile-v*'
+  pull_request:
+    paths:
+      - 'src/apps/mobile/ai-messenger/**'
+      - 'scripts/ci/**'
+      - '.github/actions/setup-nsh/**'
+      - '.github/workflows/mobile-package.yml'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Existing mobile tag to package, for example mobile-v0.1.0.'
+        required: false
+        type: string
+      publish_release:
+        description: 'Create or update a GitHub prerelease with the Android APK and testing links.'
+        required: false
+        default: false
+        type: boolean
+      build_harmony:
+        description: 'Run the HarmonyOS job on a self-hosted DevEco runner.'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mobile-package-${{ github.event_name == 'pull_request' && github.event.pull_request.number || inputs.tag_name || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare mobile package
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      build: ${{ steps.meta.outputs.build }}
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      publish_release: ${{ steps.meta.outputs.publish_release }}
+      build_harmony: ${{ steps.meta.outputs.build_harmony }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Resolve package metadata
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_BUILD_HARMONY: ${{ inputs.build_harmony }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "push" && "$REF_NAME" == mobile-v* ]]; then
+            TAG_NAME="$REF_NAME"
+            VERSION="${TAG_NAME#mobile-v}"
+            PUBLISH_RELEASE=true
+            BUILD_HARMONY=false
+          elif [[ -n "$INPUT_TAG_NAME" ]]; then
+            TAG_NAME="$INPUT_TAG_NAME"
+            [[ "$TAG_NAME" == mobile-v* ]] || { echo "tag_name must start with mobile-v" >&2; exit 1; }
+            VERSION="${TAG_NAME#mobile-v}"
+            PUBLISH_RELEASE="${INPUT_PUBLISH_RELEASE:-false}"
+            BUILD_HARMONY="${INPUT_BUILD_HARMONY:-false}"
+          else
+            TAG_NAME=""
+            VERSION="$(jq -r '.version' src/apps/mobile/ai-messenger/nsh.json)"
+            PUBLISH_RELEASE=false
+            BUILD_HARMONY="${INPUT_BUILD_HARMONY:-false}"
+          fi
+
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]] || {
+            echo "Invalid mobile version: $VERSION" >&2
+            exit 1
+          }
+          if [[ "$PUBLISH_RELEASE" == "true" && -z "$TAG_NAME" ]]; then
+            echo "Publishing requires an existing mobile-v* tag." >&2
+            exit 1
+          fi
+          printf 'version=%s\nbuild=%s\ntag_name=%s\npublish_release=%s\nbuild_harmony=%s\n' \
+            "$VERSION" "$RUN_NUMBER" "$TAG_NAME" "$PUBLISH_RELEASE" "$BUILD_HARMONY" >> "$GITHUB_OUTPUT"
+
+  android:
+    name: Android APK
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.15.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          accept-android-sdk-licenses: true
+          # setup-android splits this input on spaces, so keep package names on one line.
+          packages: platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018
+      - name: Export Android SDK paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "ANDROID_HOME=${ANDROID_HOME}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - name: Install Rust Android targets
+        run: rustup target add aarch64-linux-android armv7-linux-androideabi
+      - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/setup-nsh
+      - name: Build Android APK
+        working-directory: src/apps/mobile/ai-messenger
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD: ${{ needs.prepare.outputs.build }}
+          OUT: ${{ runner.temp }}/openbitfun-mobile/android
+        run: |
+          set -euo pipefail
+          nsh package . --target android --app-version "$VERSION" --build "$BUILD" -o "$OUT"
+          apk="$(find "$OUT" -type f -name '*.apk' -print -quit)"
+          [[ -n "$apk" ]] || { echo 'NSH produced no APK' >&2; exit 1; }
+          mkdir -p "$GITHUB_WORKSPACE/mobile-release-assets"
+          cp "$apk" "$GITHUB_WORKSPACE/mobile-release-assets/OpenBitFun-Mobile-${VERSION}-android.apk"
+          (cd "$GITHUB_WORKSPACE/mobile-release-assets" && shasum -a 256 ./*.apk > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openbitfun-mobile-${{ needs.prepare.outputs.version }}-android
+          path: mobile-release-assets/*
+          if-no-files-found: error
+
+  ios:
+    name: iOS IPA
+    needs: prepare
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.15.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+      - name: Install Rust iOS target
+        run: rustup target add aarch64-apple-ios
+      - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/setup-nsh
+      - name: Import optional Apple signing material
+        id: signing
+        shell: bash
+        env:
+          IOS_CERTIFICATE_P12_BASE64: ${{ secrets.MOBILE_IOS_CERTIFICATE_P12_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.MOBILE_IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.MOBILE_IOS_PROVISIONING_PROFILE_BASE64 }}
+          IOS_SIGNING_IDENTITY: ${{ secrets.MOBILE_IOS_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$IOS_CERTIFICATE_P12_BASE64" || -z "$IOS_PROVISIONING_PROFILE_BASE64" || -z "$IOS_SIGNING_IDENTITY" ]]; then
+            echo 'signed=false' >> "$GITHUB_OUTPUT"
+            echo 'Apple signing secrets are absent. Building an unsigned iOS app for validation.'
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/openbitfun-signing.keychain-db"
+          security create-keychain -p "$IOS_CERTIFICATE_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$IOS_CERTIFICATE_PASSWORD" "$keychain"
+          echo "$IOS_CERTIFICATE_P12_BASE64" | base64 -D > "$RUNNER_TEMP/signing.p12"
+          security import "$RUNNER_TEMP/signing.p12" -P "$IOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$IOS_CERTIFICATE_PASSWORD" "$keychain"
+          echo "$IOS_PROVISIONING_PROFILE_BASE64" | base64 -D > "$RUNNER_TEMP/OpenBitFun.mobileprovision"
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$RUNNER_TEMP/OpenBitFun.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/"
+          {
+            echo 'signed=true'
+            echo "identity=$IOS_SIGNING_IDENTITY"
+            echo "profile=$RUNNER_TEMP/OpenBitFun.mobileprovision"
+          } >> "$GITHUB_OUTPUT"
+      - name: Build iOS package
+        working-directory: src/apps/mobile/ai-messenger
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD: ${{ needs.prepare.outputs.build }}
+          OUT: ${{ runner.temp }}/openbitfun-mobile/ios
+          SIGNED: ${{ steps.signing.outputs.signed }}
+          IDENTITY: ${{ steps.signing.outputs.identity }}
+          PROFILE: ${{ steps.signing.outputs.profile }}
+        run: |
+          set -euo pipefail
+          args=(. --target ios --app-version "$VERSION" --build "$BUILD" -o "$OUT")
+          if [[ "$SIGNED" == "true" ]]; then
+            args+=(--sign "$IDENTITY" --profile "$PROFILE")
+          fi
+          nsh package "${args[@]}"
+          mkdir -p "$GITHUB_WORKSPACE/mobile-release-assets"
+          ipa="$(find "$OUT" -type f -name '*.ipa' -print -quit)"
+          if [[ -n "$ipa" ]]; then
+            cp "$ipa" "$GITHUB_WORKSPACE/mobile-release-assets/OpenBitFun-Mobile-${VERSION}-ios.ipa"
+          else
+            app="$(find "$OUT" -type d -name '*.app' -print -quit)"
+            [[ -n "$app" ]] || { echo 'NSH produced no iOS app' >&2; exit 1; }
+            ditto -c -k --sequesterRsrc --keepParent "$app" \
+              "$GITHUB_WORKSPACE/mobile-release-assets/OpenBitFun-Mobile-${VERSION}-ios-unsigned.app.zip"
+          fi
+          (cd "$GITHUB_WORKSPACE/mobile-release-assets" && shasum -a 256 ./* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openbitfun-mobile-${{ needs.prepare.outputs.version }}-ios
+          path: mobile-release-assets/*
+          if-no-files-found: error
+
+  harmonyos:
+    name: HarmonyOS HAP
+    needs: prepare
+    if: needs.prepare.outputs.build_harmony == 'true'
+    runs-on: [self-hosted, harmonyos]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.15.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+      - name: Check DevEco toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v hvigorw
+          command -v ohpm
+          command -v hdc
+          test -n "${OHOS_NDK_HOME:-}"
+      - name: Install Rust HarmonyOS target
+        run: rustup target add aarch64-unknown-linux-ohos
+      - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/setup-nsh
+      - name: Build HarmonyOS HAP
+        working-directory: src/apps/mobile/ai-messenger
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD: ${{ needs.prepare.outputs.build }}
+          OUT: ${{ runner.temp }}/openbitfun-mobile/harmonyos
+        run: |
+          set -euo pipefail
+          nsh package . --target harmonyos --app-version "$VERSION" --build "$BUILD" -o "$OUT"
+          hap="$(find "$OUT" -type f -name '*.hap' -print -quit)"
+          [[ -n "$hap" ]] || { echo 'NSH produced no HAP' >&2; exit 1; }
+          mkdir -p "$GITHUB_WORKSPACE/mobile-release-assets"
+          cp "$hap" "$GITHUB_WORKSPACE/mobile-release-assets/OpenBitFun-Mobile-${VERSION}-harmonyos.hap"
+          (cd "$GITHUB_WORKSPACE/mobile-release-assets" && shasum -a 256 ./*.hap > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openbitfun-mobile-${{ needs.prepare.outputs.version }}-harmonyos
+          path: mobile-release-assets/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish mobile release
+    needs: [prepare, android, ios, harmonyos]
+    if: >-
+      always() && needs.prepare.outputs.publish_release == 'true' &&
+      needs.android.result == 'success' && needs.ios.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: openbitfun-mobile-${{ needs.prepare.outputs.version }}-android
+          path: mobile-release-assets/android
+      - uses: actions/download-artifact@v4
+        if: needs.harmonyos.result == 'success'
+        with:
+          name: openbitfun-mobile-${{ needs.prepare.outputs.version }}-harmonyos
+          path: mobile-release-assets/harmonyos
+      - name: Assemble release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p mobile-release-assets/final
+          find mobile-release-assets/android -type f -name '*.apk' -exec cp {} mobile-release-assets/final/ \;
+          if [[ "${{ needs.harmonyos.result }}" == "success" ]]; then
+            find mobile-release-assets/harmonyos -type f -name '*.hap' -exec cp {} mobile-release-assets/final/ \;
+          fi
+          find mobile-release-assets/final -maxdepth 1 -type f -print -quit | grep -q .
+          (
+            cd mobile-release-assets/final
+            if compgen -G '*.hap' > /dev/null; then
+              shasum -a 256 ./*.apk ./*.hap > SHA256SUMS
+            else
+              shasum -a 256 ./*.apk > SHA256SUMS
+            fi
+          )
+      - name: Create release notes
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          APK_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag_name }}/OpenBitFun-Mobile-${{ needs.prepare.outputs.version }}-android.apk
+          TESTFLIGHT_URL: ${{ vars.OPENBITFUN_IOS_TESTFLIGHT_URL || 'https://testflight.apple.com/join/eqwtwAz7' }}
+          HARMONY_INVITE_URL: ${{ vars.OPENBITFUN_HARMONY_INVITE_URL }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## OpenBitFun Mobile ${VERSION}"
+            echo
+            echo "- Android APK: [Download]($APK_URL)"
+            echo "- iOS: [TestFlight]($TESTFLIGHT_URL)"
+            if [[ -n "$HARMONY_INVITE_URL" ]]; then
+              echo "- HarmonyOS: [Testing invite]($HARMONY_INVITE_URL)"
+            else
+              echo '- HarmonyOS: testing invite pending a new platform build.'
+            fi
+          } > mobile-release-notes.md
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "OpenBitFun Mobile ${VERSION}" \
+            --prerelease \
+            --notes-file mobile-release-notes.md \
+            mobile-release-assets/final/*
